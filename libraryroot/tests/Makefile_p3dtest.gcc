@@ -1,0 +1,21 @@
+# P3DTest, the regression program for the PiStorm3D V30 merge requests.
+# Run from libraryroot:
+#   make -f tests/Makefile_p3dtest.gcc P96INC=<Picasso96Develop>/Include
+# Builds the client import library (Makefile_dispatch_stub.gcc importlib)
+# for a 68020/68881 client first, then bin/P3DTest.
+
+CC      := m68k-amigaos-gcc
+P96INC  ?= Picasso96Develop/Include
+BINDIR  ?= bin
+IMPORTLIB := lib/libminigl_dispatch.a
+CFLAGS  := -std=gnu99 -noixemul -m68020 -m68881 -O2 -Wall -Wextra -Wno-pointer-sign -Iinclude -I$(P96INC)
+
+.PHONY: all importlib
+all: $(BINDIR)/P3DTest
+
+importlib:
+	$(MAKE) -f Makefile_dispatch_stub.gcc CPU=68020 importlib
+
+$(BINDIR)/P3DTest: tests/p3dtest.c importlib
+	mkdir -p $(BINDIR)
+	$(CC) $(CFLAGS) tests/p3dtest.c $(IMPORTLIB) -lm -lamiga -o $@
