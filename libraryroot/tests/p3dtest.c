@@ -46,6 +46,18 @@
  *                                    start "P3DTest CASE=probe" in another shell
  *                                    meanwhile: the probe opens and closes the
  *                                    library, the holder's context must survive
+ *   swapset    R   core-12           sets GL_UNPACK_SWAP_BYTES and leaves; then
+ *   swapcheck  R                     (library held) uploads big-endian 16-bit
+ *                                    texels without it: must not be swapped
+ *   xdelete    R   core-01           a fullscreen context deleted from another
+ *   xdeletew   R                     process (window context): must return,
+ *                                    and a new context must work afterwards
+ *
+ * Several programs at once (core-19 / shell-04), each beside "holder" in
+ * another shell: duo (a context of its own, drawing), leaver (leaves without
+ * mglDeleteContext), full (a fullscreen context: its render runs on after
+ * mglSwitchDisplay), loop (mglMainLoop with an idle callback; the loop must
+ * not hold the library).
  *
  * Cases for work that is NOT in these merge requests (several contexts at
  * once, lighting on the CPU, the panning flip) or for checks that found no
@@ -53,7 +65,7 @@
  * litcpu cases compare the shader with itself and pass -- except litcpu2,
  * which needs the CPU path and fails:
  *   twoside2, litcpu, litcpu2, litcpu3, litcpu4   S   CPU lighting
- *   multi, duo, intruder                          R   several contexts
+ *   multi, intruder                               R   several contexts
  *   pan                                           R   panning flip (ENV
  *                                                     MGLPanFlip=1)
  *   cache                                         S   CPU-painted canvas, then
@@ -73,6 +85,7 @@
 #include <exec/memory.h>
 #include <dos/dos.h>
 #include <dos/rdargs.h>
+#include <dos/dostags.h>
 #include <intuition/intuition.h>
 #include <graphics/gfx.h>
 #include <graphics/rastport.h>
@@ -1949,6 +1962,215 @@ static void PanCase(void)
     mglDeleteContext();
 }
 
+/* R: a fullscreen context (single-buffered, the default: its render runs on
+ * after mglSwitchDisplay) drawing 150 frames, ~10 s. Run beside "holder":
+ * with two contexts the other program's present must not overlap this one's
+ * render. Reports the frames and the GL error at the end. */
+static void FullCase(void)
+{
+    LONG i;
+    GLenum err;
+
+    if (!mglCreateContext(0, 0, 640, 480))
+    {
+        WantInt("full: a fullscreen context", 0, 1);
+        return;
+    }
+    Reset();
+    glViewport(0, 0, 640, 480);
+    glMatrixMode(GL_PROJECTION);
+    glLoadIdentity();
+    glOrtho(0.0, 640.0, 480.0, 0.0, -1.0, 1.0);
+    glMatrixMode(GL_MODELVIEW);
+    for (i = 0; i < 150; i++)
+    {
+        float c = (float)(i % 3) * 0.5f;
+
+        glClearColor(c, 0.2f, 1.0f - c, 1.0f);
+        glClear(GL_COLOR_BUFFER_BIT);
+        glColor4f(1.0f, 1.0f, 1.0f, 1.0f);
+        glBegin(GL_TRIANGLES);
+        glVertex3f(100.0f + (GLfloat)(i * 2), 100.0f, 0.0f);
+        glVertex3f(100.0f + (GLfloat)(i * 2), 380.0f, 0.0f);
+        glVertex3f(400.0f + (GLfloat)(i * 2), 240.0f, 0.0f);
+        glEnd();
+        mglSwitchDisplay();
+        Delay(3);
+    }
+    err = glGetError();
+    Note("full: frames drawn", i);
+    WantInt("full: GL error after the frames", (LONG)err, GL_NO_ERROR);
+    mglDeleteContext();
+}
+
+/* R: mglMainLoop in a window context of its own, its idle callback drawing
+ * 150 frames and then calling mglExit. Run beside "holder": the loop must not
+ * hold the library for its whole run (the holder would stall), and its own
+ * flushes must not overlap the holder's calls. */
+static LONG s_loop_frames;
+
+static void LoopIdle(void)
+{
+    float c = (float)(s_loop_frames % 2);
+
+    glClearColor(c, 0.5f, 1.0f - c, 1.0f);
+    glClear(GL_COLOR_BUFFER_BIT);
+    mglSwitchDisplay();
+    Delay(3);
+    if (++s_loop_frames >= 150)
+        mglExit();
+}
+
+static void LoopCase(void)
+{
+    GLenum err;
+
+    mglChooseWindowMode(GL_TRUE);
+    if (!mglCreateContext(20, 20, 160, 120))
+    {
+        WantInt("loop: a window context", 0, 1);
+        return;
+    }
+    s_loop_frames = 0;
+    mglIdleFunc(LoopIdle);
+    mglMainLoop();
+    err = glGetError();
+    Note("loop: frames drawn by the idle callback", s_loop_frames);
+    WantInt("loop: frames", s_loop_frames, 150);
+    WantInt("loop: GL error after the loop", (LONG)err, GL_NO_ERROR);
+    mglDeleteContext();
+}
+
+/* swapset / swapcheck (run one after the other, the library held between
+ * them): swapset turns GL_UNPACK_SWAP_BYTES on and leaves; swapcheck, a
+ * program that never touches it, uploads a big-endian 16-bit luminance
+ * 0x8000 and must read 0.5. A library that keeps the setting for the library
+ * instead of the context hands swapcheck 0x0080 (black). */
+static void SwapSetCase(void)
+{
+    glPixelStorei(GL_UNPACK_SWAP_BYTES, GL_TRUE);
+    WantInt("swapset: GL_UNPACK_SWAP_BYTES set, GL error", (LONG)glGetError(), GL_NO_ERROR);
+}
+
+static void SwapCheckCase(void)
+{
+    static GLubyte be[4 * 4 * 2];
+    GLuint t;
+    int i;
+
+    Reset();
+    for (i = 0; i < 16; i++)
+    {
+        be[i * 2 + 0] = 0x80;   /* 0x8000 big-endian: 0.5 */
+        be[i * 2 + 1] = 0x00;
+    }
+    glGenTextures(1, &t);
+    glBindTexture(GL_TEXTURE_2D, t);
+    Nearest();
+    glTexImage2D(GL_TEXTURE_2D, 0, GL_LUMINANCE, 4, 4, 0, GL_LUMINANCE, GL_UNSIGNED_SHORT, be);
+    glEnable(GL_TEXTURE_2D);
+    glTexEnvi(GL_TEXTURE_ENV, GL_TEXTURE_ENV_MODE, GL_REPLACE);
+    Begin();
+    TexQuad();
+    Show();
+    Want("swapcheck: BE 16-bit luminance, swap never set = 0.5", 64, 64, 0.5f, 0.5f, 0.5f);
+    glTexEnvi(GL_TEXTURE_ENV, GL_TEXTURE_ENV_MODE, GL_MODULATE);
+    glDisable(GL_TEXTURE_2D);
+    glDeleteTextures(1, &t);
+}
+
+/* xdelete / xdeletew: a fullscreen (or window) context, drawn in this task,
+ * is deleted from ANOTHER process -- the submit task belongs to this task, so
+ * the delete must not wait for it. Then a new context of the same kind is
+ * made, drawn and deleted normally, to show the library still works. A delete
+ * that hangs is reported after ten seconds (the other process stays stuck). */
+static struct Task *s_xd_main;
+static GLcontext s_xd_ctx;
+static volatile LONG s_xd_done;
+
+static void XDeleteEntry(void)
+{
+    MiniGLDispatch->MGLDeleteContext(s_xd_ctx);
+    Forbid();               /* the flag and the signal before this process ends */
+    s_xd_done = 1;
+    Signal(s_xd_main, SIGBREAKF_CTRL_F);
+}
+
+static BOOL XMake(BOOL window)
+{
+    if (window)
+        mglChooseWindowMode(GL_TRUE);
+    return (BOOL)(mglCreateContext(window ? 40 : 0, window ? 40 : 0, window ? 320 : 640,
+                                   window ? 240 : 480) != NULL);
+}
+
+static void XFrames(int n)
+{
+    int i;
+
+    Reset();
+    glViewport(0, 0, 320, 240);
+    for (i = 0; i < n; i++)
+    {
+        glClearColor((float)(i & 1), 0.3f, 0.6f, 1.0f);
+        glClear(GL_COLOR_BUFFER_BIT);
+        mglSwitchDisplay();
+        Delay(2);
+    }
+}
+
+static void XDeleteCase(BOOL window)
+{
+    const char *kind = window ? "xdeletew" : "xdelete";
+    char what[72];
+    int i;
+
+    if (!XMake(window))
+    {
+        strcpy(what, kind);
+        strcat(what, ": a context");
+        WantInt(what, 0, 1);
+        return;
+    }
+    XFrames(10);
+    s_xd_main = FindTask(NULL);
+    s_xd_ctx = *MiniGLDispatch->currentContext;
+    s_xd_done = 0;
+    SetSignal(0, SIGBREAKF_CTRL_F);
+    if (CreateNewProcTags(NP_Entry, (ULONG)XDeleteEntry, NP_Name, (ULONG)"P3DTest xdelete",
+                          NP_StackSize, 16384, TAG_DONE) == NULL)
+    {
+        Printf("%s: no process\n", (LONG)kind);
+        return;
+    }
+    for (i = 0; i < 500 && !s_xd_done; i++)
+        Delay(1);
+    strcpy(what, kind);
+    strcat(what, ": delete from another process returned");
+    WantInt(what, (LONG)s_xd_done, 1);
+    if (!s_xd_done)
+        return;             /* hung: leave the rest alone */
+    SetSignal(0, SIGBREAKF_CTRL_F);
+    *MiniGLDispatch->currentContext = (GLcontext)0;   /* the inline would have */
+
+    if (!XMake(window))
+    {
+        strcpy(what, kind);
+        strcat(what, ": a new context after it");
+        WantInt(what, 0, 1);
+        return;
+    }
+    XFrames(10);
+    strcpy(what, kind);
+    strcat(what, ": the new context draws, GL error");
+    WantInt(what, (LONG)glGetError(), GL_NO_ERROR);
+    mglDeleteContext();
+    strcpy(what, kind);
+    strcat(what, ": and is deleted normally");
+    Count(TRUE);
+    Printf("PASS %s\n", (LONG)what);
+}
+
 /* --- main ------------------------------------------------------------------------- */
 
 int main(void)
@@ -2026,6 +2248,27 @@ int main(void)
         rc = (failed != 0) ? RETURN_WARN : RETURN_OK;
         goto out;
     }
+    if (Selected("xdelete", FALSE) || Selected("xdeletew", FALSE))
+    {
+        XDeleteCase((BOOL)Selected("xdeletew", FALSE));
+        Printf("P3DTest: %ld passed, %ld failed\n", passed, failed);
+        rc = (failed != 0) ? RETURN_WARN : RETURN_OK;
+        goto out;
+    }
+    if (Selected("loop", FALSE))
+    {
+        LoopCase();
+        Printf("P3DTest: %ld passed, %ld failed\n", passed, failed);
+        rc = (failed != 0) ? RETURN_WARN : RETURN_OK;
+        goto out;
+    }
+    if (Selected("full", FALSE))
+    {
+        FullCase();
+        Printf("P3DTest: %ld passed, %ld failed\n", passed, failed);
+        rc = (failed != 0) ? RETURN_WARN : RETURN_OK;
+        goto out;
+    }
     if (Selected("duo", FALSE))
     {
         DuoCase();
@@ -2039,6 +2282,31 @@ int main(void)
     {
         Printf("probe: library opened, closing without a context\n");
         rc = RETURN_OK;
+        goto out;
+    }
+    /* R: a program that leaves WITHOUT mglDeleteContext (run beside "holder",
+     * which must keep drawing): a bitmap context, three frames, then exit. The
+     * context and its bitmap are left behind on purpose -- that is the case. */
+    if (Selected("leaver", FALSE))
+    {
+        struct BitMap *lb = AllocBitMap(S, S, 32, BMF_MINPLANES, scr->RastPort.BitMap);
+        int f;
+
+        if (lb != NULL && mglCreateContextFromBitMap(lb))
+        {
+            Reset();
+            for (f = 0; f < 3; f++)
+            {
+                glClearColor(0.0f, 1.0f, 0.0f, 1.0f);
+                glClear(GL_COLOR_BUFFER_BIT);
+                mglSwitchDisplay();
+            }
+            Delay(25);
+            Printf("leaver: 3 frames drawn, leaving without mglDeleteContext\n");
+            rc = RETURN_OK;
+        }
+        else
+            Printf("leaver: no context\n");
         goto out;
     }
     if (Selected("intruder", FALSE))
@@ -2104,6 +2372,10 @@ int main(void)
         AddCase();
     if (Selected("add2", TRUE))
         Add2Case();
+    if (Selected("swapset", FALSE))
+        SwapSetCase();
+    if (Selected("swapcheck", FALSE))
+        SwapCheckCase();
     if (Selected("texswap", TRUE))
         TexSwapCase();
     if (Selected("lscape", FALSE))
